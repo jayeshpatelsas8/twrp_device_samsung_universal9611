@@ -1,0 +1,256 @@
+name: Build 6.12 Kernel for Galaxy F41 (Experimental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "Branch, tag, or commit in Parbindar7/kernel_samsung_universal9611-6.12"
+        required: true
+        default: "release"
+        type: string
+      builtin_mode:
+        description: "all_builtin = flip =m drivers to =y (no vendor_dlkm needed); upstream_modules = keep =m + vendor_dlkm.img"
+        required: true
+        default: "all_builtin"
+        type: choice
+        options:
+          - all_builtin
+          - upstream_modules
+      dtbo_hw_rev_end:
+        description: "DTBO custom1 hw_rev end (0x000000ff matches F41 S-Boot; 0x00000000 matches upstream M31)"
+        required: true
+        default: "0x000000ff"
+        type: choice
+        options:
+          - "0x000000ff"
+          - "0x00000000"
+      pack_ak3:
+        description: "Pack AnyKernel3 flashable zip (experimental, no vendor_dlkm in all_builtin mode)"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: write
+
+jobs:
+  build-612:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Free up disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/boost \
+            /usr/local/.ghcup \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium \
+            /usr/local/lib/node_modules
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl erofs-utils flex \
+            git kmod libelf-dev libssl-dev lz4 python3 rsync zip zlib1g-dev
+
+      - name: Clone kernel_samsung_universal9611-6.12 & download Clang r536225
+        run: |
+          rm -rf "$HOME/k612" "$HOME/clang-r536225" "$HOME/k612-out" /tmp/clang-r536225.tar.gz
+          mkdir -p "$HOME/clang-r536225" "$HOME/k612-out"
+
+          git clone --depth=1 -b "${{ inputs.kernel_ref }}" \
+            https://github.com/Parbindar7/kernel_samsung_universal9611-6.12.git \
+            "$HOME/k612"
+
+          echo "=== Downloading AOSP clang-r536225 ==="
+          curl -fsSL \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r536225.tar.gz" \
+            -o /tmp/clang-r536225.tar.gz
+          tar -xzf /tmp/clang-r536225.tar.gz -C "$HOME/clang-r536225"
+          rm -f /tmp/clang-r536225.tar.gz
+
+          "$HOME/clang-r536225/bin/clang" --version | head -n 2
+          git -C "$HOME/k612" rev-parse HEAD
+
+      - name: Audit tzdev nodes, DTS, & configure F41 6.12 build
+        run: |
+          KDIR="$HOME/k612/kernel-6.12"
+          OUT="$HOME/k612-out"
+          export PATH="$HOME/clang-r536225/bin:$PATH"
+
+          echo "=== Auditing tzdev driver nodes expected by F41 4.14 userspace ==="
+          for sym in s5p-smem tzic iccc_ready tzdev tziwsock tziwshmem tzirs; do
+            hits="$(grep -rl "$sym" "$KDIR/drivers/misc/tzdev" "$KDIR/drivers" 2>/dev/null | head -n 3 | tr '\n' ' ' || true)"
+            if [ -n "$hits" ]; then
+              echo "  OK  $sym -> $hits"
+            else
+              echo "  WARN MISSING $sym in drivers/"
+            fi
+          done
+
+          cd "$KDIR"
+          make O="$OUT" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 exynos9611_m31_defconfig
+
+          # Patch DTBO hw_rev range copy for F41 (never mutates upstream git history)
+          DTBO_CFG="$KDIR/build_kernel/configs/dtbo/f41-test.cfg"
+          cp -f "$KDIR/build_kernel/configs/dtbo/m31.cfg" "$DTBO_CFG"
+          sed -i "s/custom1=0x00000000/custom1=${{ inputs.dtbo_hw_rev_end }}/" "$DTBO_CFG"
+          echo "=== Using DTBO config ==="
+          cat "$DTBO_CFG"
+
+          if [ "${{ inputs.builtin_mode }}" = "all_builtin" ]; then
+            echo "=== Flipping all =m options in .config to =y (no vendor_dlkm required) ==="
+            MOD_LIST="$(grep -oE '^CONFIG_[A-Z0-9_]+=m$' "$OUT/.config" | sed 's/=m$//' || true)"
+            MOD_COUNT="$(printf '%s\n' "$MOD_LIST" | grep -c '^CONFIG_' || true)"
+            echo "Found $MOD_COUNT =m symbols before conversion."
+            for cfg in $MOD_LIST; do
+              "$KDIR/scripts/config" --file "$OUT/.config" -e "$cfg"
+            done
+          fi
+
+          # Preserve GKI-style localversion format from build_kernel.py
+          BRANCH="$(grep -oE '^BRANCH=android[0-9]+' "$KDIR/build.config.constants" | cut -d= -f2 || echo android16)"
+          KMI="$(grep -oE '^KMI_GENERATION=[0-9]+' "$KDIR/build.config.constants" | cut -d= -f2 || echo 0)"
+          SHA12="$(git -C "$KDIR" rev-parse --short=12 HEAD)"
+          LOCALVER="-${BRANCH}-${KMI}-g${SHA12}-4k"
+          echo "Setting CONFIG_LOCALVERSION=$LOCALVER"
+          "$KDIR/scripts/config" --file "$OUT/.config" \
+            --set-str CONFIG_LOCALVERSION "$LOCALVER" \
+            -d CONFIG_LOCALVERSION_AUTO
+
+          make O="$OUT" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 olddefconfig
+
+          echo "=== Key Config Audit ==="
+          AUDIT="$HOME/k612_config_audit.txt"
+          {
+            echo "builtin_mode=${{ inputs.builtin_mode }}"
+            echo "dtbo_hw_rev_end=${{ inputs.dtbo_hw_rev_end }}"
+            echo "localversion=$LOCALVER"
+            echo "--- Core Android 17 / TEEGRIS / Debug ---"
+            for sym in \
+              CONFIG_DM_DEFAULT_KEY \
+              CONFIG_FS_ENCRYPTION \
+              CONFIG_FS_ENCRYPTION_INLINE_CRYPT \
+              CONFIG_BLK_INLINE_ENCRYPTION \
+              CONFIG_F2FS_FS \
+              CONFIG_EROFS_FS \
+              CONFIG_BPF_JIT \
+              CONFIG_PSTORE \
+              CONFIG_PSTORE_RAM \
+              CONFIG_TZDEV \
+              CONFIG_MALI_MIDGARD \
+              CONFIG_SCSI_UFS_EXYNOS \
+              CONFIG_DRM_EXYNOS \
+              CONFIG_DRM_PANEL_SAMSUNG_EA8076 \
+              CONFIG_TOUCHSCREEN_MELFAS_MSS100 \
+              CONFIG_USB_DWC3 \
+              CONFIG_USB_DWC3_EXYNOS \
+              CONFIG_USB_DWC3_DUAL_ROLE \
+              CONFIG_USB_DWC3_HOST \
+              CONFIG_USB_DWC3_OTG \
+              CONFIG_SND_USB_AUDIO \
+              CONFIG_EXYNOS_PM \
+              CONFIG_EXYNOS_PM_QOS \
+              CONFIG_MUIC_SM5713 \
+              CONFIG_CHARGER_SM5713 \
+              CONFIG_BATTERY_SM5713; do
+              grep -E "^(${sym}=|# ${sym} is not set)" "$OUT/.config" || echo "$sym=<absent>"
+            done
+            echo "--- Remaining =m symbols ---"
+            grep -E '^CONFIG_[A-Z0-9_]+=m$' "$OUT/.config" || echo "(none)"
+          } | tee "$AUDIT"
+
+          # Warn-only or fatal check on critical boot requirements
+          for req in CONFIG_DM_DEFAULT_KEY CONFIG_FS_ENCRYPTION CONFIG_F2FS_FS CONFIG_EROFS_FS CONFIG_PSTORE_RAM; do
+            grep -q "^${req}=y$" "$OUT/.config" || {
+              echo "ERROR: Required option ${req}=y is missing!"
+              exit 1
+            }
+          done
+
+      - name: Compile 6.12 Image, DTB, DTBO (& optional modules/vendor_dlkm)
+        run: |
+          KDIR="$HOME/k612/kernel-6.12"
+          OUT="$HOME/k612-out"
+          export PATH="$HOME/clang-r536225/bin:$PATH"
+          cd "$KDIR"
+
+          if [ "${{ inputs.builtin_mode }}" = "all_builtin" ]; then
+            make O="$OUT" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 -j"$(nproc --all)" \
+              DTC_FLAGS=-@ Image exynos/exynos9611-m31.dtb exynos/exynos9611-m31.dtbo
+          else
+            make O="$OUT" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 -j"$(nproc --all)" \
+              DTC_FLAGS=-@ Image modules exynos/exynos9611-m31.dtb exynos/exynos9611-m31.dtbo
+          fi
+
+          MKDTBO="$KDIR/build_kernel/bin/mkdtboimg.py"
+          DTS_DIR="$OUT/arch/arm64/boot/dts/exynos"
+          DTB_IMG="$OUT/arch/arm64/boot/exynos9611-f41-test.dtb.img"
+          DTBO_IMG="$OUT/arch/arm64/boot/dtbo-f41-test.img"
+          python3 "$MKDTBO" cfg_create "$DTB_IMG" "$KDIR/build_kernel/configs/dtb/exynos9611-m31.cfg" --dtb-dir "$DTS_DIR"
+          python3 "$MKDTBO" cfg_create "$DTBO_IMG" "$KDIR/build_kernel/configs/dtbo/f41-test.cfg" --dtb-dir "$DTS_DIR"
+
+          mkdir -p "$GITHUB_WORKSPACE/output-612"
+          cp -f "$OUT/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/output-612/Image"
+          cp -f "$DTB_IMG" "$GITHUB_WORKSPACE/output-612/exynos9611-f41-test.dtb.img"
+          cp -f "$DTBO_IMG" "$GITHUB_WORKSPACE/output-612/dtbo-f41-test.img"
+          cp -f "$OUT/.config" "$GITHUB_WORKSPACE/output-612/kernel-6.12.config"
+          cp -f "$HOME/k612_config_audit.txt" "$GITHUB_WORKSPACE/output-612/config_audit.txt"
+
+          # Pack AnyKernel3 zip if requested (all_builtin omits vendor_dlkm.img so it fits current 4.14 super layout)
+          if [ "${{ inputs.pack_ak3 }}" = "true" ]; then
+            if [ "${{ inputs.builtin_mode }}" = "all_builtin" ]; then
+              python3 - <<'PY'
+          import zipfile
+          from datetime import datetime
+          from pathlib import Path
+
+          ak3 = Path.home() / "k612/kernel-6.12/AnyKernel3"
+          out_dir = Path(__import__("os").environ["GITHUB_WORKSPACE"]) / "output-612"
+          zip_path = out_dir / f"Everline-6.12-f41-builtin-EXPERIMENTAL-{datetime.utcnow().strftime('%Y%m%d')}.zip"
+          base_files = [
+              "META-INF/com/google/android/update-binary",
+              "META-INF/com/google/android/updater-script",
+              "tools/ak3-core.sh",
+              "tools/busybox",
+              "tools/magiskboot",
+              "anykernel.sh",
+              "version",
+          ]
+          with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for rel in base_files:
+                  zf.write(ak3 / rel, arcname=rel)
+              zf.write(out_dir / "Image", arcname="Image")
+              zf.write(out_dir / "exynos9611-f41-test.dtb.img", arcname="dtb")
+              zf.write(out_dir / "dtbo-f41-test.img", arcname="dtbo.img")
+          print(f"Packed {zip_path} ({zip_path.stat().st_size:,} bytes)")
+          PY
+            else
+              echo "=== upstream_modules mode: delegating vendor_dlkm.img + AK3 zip to build_kernel.py ==="
+              python3 "$KDIR/build_kernel.py" --target m31 --allow-dirty --out "$OUT" --toolchain "$HOME/clang-r536225"
+              cp -f "$OUT/vendor_dlkm.img" "$GITHUB_WORKSPACE/output-612/" || true
+              cp -f "$OUT"/Everline-X-m31-*.zip "$GITHUB_WORKSPACE/output-612/" || true
+            fi
+          fi
+
+          ls -lh "$GITHUB_WORKSPACE/output-612/"
+
+      - name: Upload 6.12 experimental artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-6.12-f41-${{ inputs.builtin_mode }}
+          path: output-612/
+          retention-days: 14
