@@ -152,3 +152,6 @@ ifeq ($(TW_F41_ENABLE_CRYPTO),true)
     TARGET_RECOVERY_DEVICE_MODULES += \
         f41_crypto_recovery_files
 endif
+
+TARGET_USES_LOGD := true
+TWRP_INCLUDE_LOGCAT := true
