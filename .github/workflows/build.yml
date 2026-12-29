@@ -187,7 +187,7 @@ jobs:
             git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
               https://github.com/Parbindar7/android_kernel_samsung_universal9611.git \
               "$KSRC"
-            git -C "$KSRC" apply "$GITHUB_WORKSPACE/samsung-fscrypt.patch"
+            git -C "$KSRC" apply "$GITHUB_WORKSPACE/repo/samsung-fscrypt.patch"
 
             curl -fsSL \
               "https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-20.0.0git-release/WeebX-Clang-20.0.0git.tar.gz" \
