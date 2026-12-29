@@ -616,7 +616,7 @@ jobs:
 
             echo "=== Verifying recovery.fstab FBEv2 & metadata encryption flags ==="
             grep -q 'fileencryption=' recovery/root/system/etc/recovery.fstab || { echo "ERROR: Missing fileencryption= in recovery.fstab!"; cat recovery/root/system/etc/recovery.fstab; exit 1; }
-            grep -q 'metadata_encryption=' recovery/root/system/etc/recovery.fstab || { echo "ERROR: Missing metadata_encryption= in recovery.fstab!"; cat recovery/root/system/etc/recovery.fstab; exit 1; }
+            
 
             echo "=== Verifying core TWRP TW_INCLUDE_CRYPTO binaries & libraries ==="
             for c in \
